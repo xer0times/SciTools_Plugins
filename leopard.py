@@ -2,6 +2,7 @@ import understand
 import sys
 import csv
 from collections import defaultdict
+from collections import Counter
 
 db = understand.Db
 functions_leopard = defaultdict(list)
@@ -115,7 +116,7 @@ def get_c_cpp_files():
 
 def get_c_cpp_functions(source_file : understand.Ent):
     result = []
-    for func in source_file.ents('','function ~unresolved ~volatile ~template'):
+    for func in source_file.ents('','function ~unresolved ~volatile ~template ~interface'):
         result.append(func)
     return result
 
@@ -143,20 +144,152 @@ def calc_v2(func : understand.Ent, ref_lines):
                 #             result += 1
     return result
 
-def calc_v3(func : understand.Ent):
-    # Number of pointer arithmetic
-    return len(func.refs('deref'))
-
-def calc_v4_v5(func : understand.Ent):
+def calc_v3_v4_v5(func : understand.Ent):
+    # 3: Number of pointer arithmetic
     # 4: Number of variables involved in pointer arithmetic
     # 5: Max pointer arithmetic a variable is involved in
-    v4 = 0
-    v5 = 0
-    for ref in func.refs("define"):
-        tmp = len(ref.ent().refs('C Assignby Ptr Indirect'))
-        v5 = max(v5, tmp)
-        v4 += tmp
-    return v4,v5
+
+    POINTER_REF_KINDS = set([
+        "Pointer", "Ref Parameter", "Reference Function",
+    ])
+
+    def is_unary_deref(lex, prev_lex):
+        if lex is None or lex.text() != "*":
+            return False
+        if prev_lex is None:
+            return True
+        prev = prev_lex.text()
+        if prev.isidentifier() or prev.isdigit() or prev == ')':
+            return False
+        return True
+
+    def resolve_identifier_ent(db, identifier, filename, start_line, end_line):
+        candidates = db.lookup(identifier) or []
+        for e in candidates:
+            kind = (e.kindname() or "").lower()
+            if not any(k in kind for k in ("variable", "field", "member", "parameter")):
+                continue
+            # prefer an entity that has a ref inside this function's lines in the same file
+            for r in e.refs():
+                rf = r.file()
+                if not rf:
+                    continue
+                if rf.longname() != filename:
+                    continue
+                rline = r.line()
+                if rline and start_line <= rline <= end_line:
+                    return e
+        # fallback: return first reasonable candidate
+        for e in candidates:
+            kind = (e.kindname() or "").lower()
+            if any(k in kind for k in ("variable", "field", "member", "parameter")):
+                return e
+        return None
+    try:
+        refs = func.refs()
+        define_ref = func.refs("define")[0]
+        start_line = define_ref.line()
+        end_ref = func.refs("end")[0]
+        end_line = end_ref.line()
+        file_ent = define_ref.file()
+        filename = file_ent.longname()
+        lexer = db.lexer(filename)
+        lexemes = lexer.lexemes(start_line, end_line)
+    except :
+        return 0,0,0
+    
+    var_counts = Counter()
+    total_pointer_ops = 0
+
+    # helper to resolve entity from a lexeme (first try lexeme.ref(), then name-based resolver)
+    def ent_from_lex(lex):
+        if not lex:
+            return None
+        try:
+            lref = lex.ref()
+        except Exception:
+            lref = None
+        if lref and lref.ent():
+            return lref.ent()
+        txt = lex.text()
+        if txt and txt.isidentifier():
+            return resolve_identifier_ent(db, txt, filename, start_line, end_line)
+        return None
+
+    # 1) count pointer-style Ref kinds that Understand provided
+    for r in refs:
+        kname = r.kindname() or ""
+        if kname in POINTER_REF_KINDS:
+            total_pointer_ops += 1
+            ref_ent = r.ent()
+            if ref_ent:
+                var_counts[ref_ent.longname()] += 1
+
+    # 2) lexical scan
+    for i, lx in enumerate(lexemes):
+        txt = lx.text()
+        prev = lexemes[i - 1] if i > 0 else None
+        nxt = lexemes[i + 1] if i + 1 < len(lexemes) else None
+
+        if txt == "->":
+            total_pointer_ops += 1
+            left_ent = ent_from_lex(prev)
+            if left_ent:
+                var_counts[left_ent.longname()] += 1
+            continue
+
+        if txt in ("++", "--"):
+            total_pointer_ops += 1
+            candidate = ent_from_lex(prev) or ent_from_lex(nxt)
+            if candidate:
+                var_counts[candidate.longname()] += 1
+            continue
+
+        if txt in ("+=", "-="):
+            total_pointer_ops += 1
+            ent_left = ent_from_lex(prev)
+            if ent_left:
+                var_counts[ent_left.longname()] += 1
+            continue
+
+        if txt in ("+", "-"):
+            left_is_id = prev and prev.text().isidentifier()
+            right_is_id = nxt and nxt.text().isidentifier()
+            left_is_num = prev and (prev.text().isdigit() or prev.text().startswith("0x"))
+            right_is_num = nxt and (nxt.text().isdigit() or (nxt.text().startswith("0x")))
+            if (left_is_id and right_is_num) or (right_is_id and left_is_num) or (left_is_id and right_is_id):
+                total_pointer_ops += 1
+                if left_is_id:
+                    ent_l = ent_from_lex(prev)
+                    if ent_l:
+                        var_counts[ent_l.longname()] += 1
+                if right_is_id:
+                    ent_r = ent_from_lex(nxt)
+                    if ent_r:
+                        var_counts[ent_r.longname()] += 1
+            continue
+
+        # unary deref '*'
+        if txt == "*" and is_unary_deref(lx, prev):
+            total_pointer_ops += 1
+            ent_n = ent_from_lex(nxt)
+            if ent_n:
+                var_counts[ent_n.longname()] += 1
+            continue
+
+        # array indexing a[b]
+        if txt == "[":
+            if prev and prev.text().isidentifier():
+                total_pointer_ops += 1
+                ent_prev = ent_from_lex(prev)
+                if ent_prev:
+                    var_counts[ent_prev.longname()] += 1
+            continue
+
+    unique_vars = len(var_counts)
+    max_ops_for_var = max(var_counts.values()) if var_counts else 0
+
+    return total_pointer_ops, unique_vars, max_ops_for_var
 
 def calc_v6_v7_v8(func : understand.Ent):
     # 6: Number of nested control structures
@@ -285,8 +418,7 @@ def calc_leopard():
             leopard.cm.c2, leopard.cm.c3, leopard.cm.c4 = calc_c2_c3_c4(func)
             leopard.vm.v1 = len(func.parameters().split(','))
             leopard.vm.v2 = calc_v2(func, local_ref_lines)
-            leopard.vm.v3 = calc_v3(func)
-            leopard.vm.v4, leopard.vm.v5 = calc_v4_v5(func)
+            leopard.vm.v3, leopard.vm.v4, leopard.vm.v5 = calc_v3_v4_v5(func)
             leopard.vm.v6, leopard.vm.v7, leopard.vm.v8 = calc_v6_v7_v8(func)
             leopard.vm.v9, leopard.vm.v11 = calc_v9_v11(func, merged_ref_lines)
             leopard.vm.v10 = calc_v10(func)
